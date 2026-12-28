@@ -1,0 +1,40 @@
+[project]
+name = "fine-tuned-ingredient-checker"
+version = "0.1.0"
+description = "Hybrid regex + fine-tuned Qwen3-8B dietary ingredient checker"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7,<3",
+    "datasets>=3.0",
+    "openai>=1.100",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "mypy>=1.10"]
+# GPU-only (CUDA). Not needed for tests.
+train = ["unsloth", "trl", "transformers", "torch"]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-W error"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["datasets"]
+ignore_missing_imports = true  # datasets ships no type stubs
+
+[[tool.mypy.overrides]]
+module = ["unsloth", "unsloth.*", "trl"]
+ignore_missing_imports = true  # GPU-only deps, not installed on dev machines
