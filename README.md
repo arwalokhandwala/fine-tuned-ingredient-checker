@@ -34,6 +34,8 @@ flowchart TD
 
 ## Quickstart
 
+No local GPU? [Open `notebooks/colab_runner.ipynb` in Colab](https://colab.research.google.com/github/arwalokhandwala/fine-tuned-ingredient-checker/blob/main/notebooks/colab_runner.ipynb) and run every cell on a free T4. It goes from data to train to eval.
+
 ```bash
 make install    # uv venv + editable install with dev deps
 ```
