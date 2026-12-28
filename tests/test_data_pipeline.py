@@ -1,5 +1,9 @@
+import time
 from pathlib import Path
 
+import pytest
+
+from src import data_pipeline
 from src.data_pipeline import MOCK_EXAMPLES, assign_restrictions, main, pick_text, split, to_request
 from src.schemas import LabeledExample
 
@@ -42,3 +46,22 @@ def test_dry_run_writes_valid_jsonl(tmp_path: Path) -> None:
         assert len(lines) == expected
         for line in lines:
             LabeledExample.model_validate_json(line)
+
+
+def test_label_requests_throttles_to_rpm(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [0.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    monkeypatch.setattr(data_pipeline, "label", lambda client, model, request: MOCK_EXAMPLES[1].label)
+
+    requests = iter([e.request for e in MOCK_EXAMPLES[:3]])
+    examples = data_pipeline.label_requests(requests, client=None, model="m", n=3, rpm=15)  # type: ignore[arg-type]
+
+    assert len(examples) == 3
+    assert sleeps == [0.0, 4.0, 4.0]  # first call immediate, then 60/15 s apart

@@ -49,7 +49,7 @@ make data-dry   # 10 mock rows -> data/dry_run/ (no network)
 ```
 
 ```bash
-make data       # real run: needs OPENAI_API_KEY (optional OPENAI_BASE_URL, LABELER_MODEL)
+make data       # real run: needs OPENAI_API_KEY (optional OPENAI_BASE_URL, LABELER_MODEL, LABELER_RPM)
 ```
 
 On a CUDA GPU machine (a T4 is enough), install the training extras first:

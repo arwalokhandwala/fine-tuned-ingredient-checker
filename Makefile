@@ -11,7 +11,7 @@ test:
 	$(PY) -m pytest
 	$(PY) -m mypy src tests
 
-# Needs OPENAI_API_KEY (+ OPENAI_BASE_URL / LABELER_MODEL for non-OpenAI endpoints).
+# Needs OPENAI_API_KEY (+ OPENAI_BASE_URL / LABELER_MODEL / LABELER_RPM for non-OpenAI endpoints).
 data:
 	$(PY) -m src.data_pipeline
 

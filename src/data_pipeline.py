@@ -9,6 +9,7 @@ import logging
 import os
 import random
 import re
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -103,11 +104,18 @@ def label(client: "OpenAI", model: str, request: IngredientCheckRequest) -> Ingr
 
 
 def label_requests(
-    requests: Iterator[IngredientCheckRequest], client: "OpenAI", model: str, n: int
+    requests: Iterator[IngredientCheckRequest], client: "OpenAI", model: str, n: int, rpm: float | None = None
 ) -> list[LabeledExample]:
-    """Label requests until `n` valid examples exist; invalid teacher output is logged and skipped."""
+    """Label requests until `n` valid examples exist; invalid teacher output is logged and skipped.
+
+    `rpm` spaces calls to stay under a provider's requests-per-minute cap (e.g. 15 on Gemini's free tier).
+    """
     examples: list[LabeledExample] = []
+    interval = 60 / rpm if rpm else 0.0
+    last_call = float("-inf")
     for request in requests:
+        time.sleep(max(0.0, last_call + interval - time.monotonic()))
+        last_call = time.monotonic()
         try:
             examples.append(LabeledExample(request=request, label=label(client, model, request)))
         except (ValidationError, ValueError) as exc:
@@ -193,6 +201,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # one INFO line per HTTP request drowns the progress log
 
     if args.dry_run:
         # Separate default dir so a dry run never overwrites paid-for teacher labels.
@@ -201,9 +210,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     else:
         from openai import OpenAI  # reads OPENAI_API_KEY / OPENAI_BASE_URL
 
+        rpm = os.environ.get("LABELER_RPM")
+
         out_dir = args.out_dir or Path("data")
         model = os.environ.get("LABELER_MODEL", DEFAULT_LABELER_MODEL)
-        examples = label_requests(stream_requests(), OpenAI(), model, args.n_train + args.n_test)
+        # Extra retries ride out an occasional 429 even with rpm set; the SDK backs off between them.
+        client = OpenAI(max_retries=8)
+        examples = label_requests(
+            stream_requests(), client, model, args.n_train + args.n_test, float(rpm) if rpm else None
+        )
         n_test = args.n_test
 
     train, test = split(examples, n_test, args.seed)
