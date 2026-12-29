@@ -58,33 +58,9 @@ Every input and every output goes through one strict Pydantic v2 contract ([src/
 
 <p align="center"><img src="docs/system-design.svg" alt="System design: phone photo, photo reader, text box, Layer 1 regex, Layer 2 model, Pydantic check, then a verdict or fail closed" width="560"></p>
 
-**The full system, with training.**
+**The full system, with training.** The offline side builds the adapter. The online side uses it in Layer 2.
 
-```mermaid
-flowchart TD
-    subgraph Training["Offline: build data and train"]
-        OFF["Open Food Facts<br/>streamed from Hugging Face"] --> T["Teacher LLM<br/>Structured Outputs"]
-        T --> P1{"Pydantic check"}
-        P1 --> D["train.jsonl: 300<br/>test.jsonl: 50"]
-        D --> Q["QLoRA with Unsloth<br/>Qwen3-8B, 4-bit, r=16"]
-    end
-
-    subgraph Inference["Online: src/predict.py"]
-        PH["Label photo"] --> OCR["Vision model reads the text<br/>src/label_reader.py"]
-        OCR -- "text shown to the user" --> A
-        OCR -- "no text found" --> X2["Ask for a new photo<br/>no verdict"]
-        A["Ingredient list + restrictions"] --> V1{"Pydantic: request"}
-        V1 -- invalid --> X["Reject"]
-        V1 -- valid --> L1["Layer 1: regex<br/>about 0.1 ms"]
-        L1 -- "violation found" --> R1["Result: DO NOT EAT<br/>source: layer_1_regex"]
-        L1 -- "no violation" --> L2["Layer 2: fine-tuned Qwen3-8B on GPU<br/>or teacher model on CPU"]
-        L2 --> V2{"Pydantic: response"}
-        V2 -- valid --> R2["Result<br/>source: layer_2_*"]
-        V2 -- "invalid or error" --> F["Fail closed: DO NOT EAT<br/>source: fail_closed"]
-    end
-
-    Q --> L2
-```
+<p align="center"><img src="docs/full-system.svg" alt="Full system: offline, Open Food Facts, teacher LLM, Pydantic check, JSONL split, QLoRA fine-tune, LoRA adapter; online, photo or text, request check, regex, fine-tuned model, response check, verdict" width="560"></p>
 
 **Why Layer 1 stops at the first violation.** A regex hit is already a "do not eat" verdict, so the model call is not necessary. This saves about 2 seconds for each obvious case. Only labels that look clean go to the model, which can find hidden ingredients.
 
