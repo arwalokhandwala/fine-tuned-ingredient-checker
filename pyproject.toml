@@ -7,6 +7,7 @@ dependencies = [
     "pydantic>=2.7,<3",
     "datasets>=3.0",
     "openai>=1.100",
+    "gradio>=6",
 ]
 
 [project.optional-dependencies]
@@ -36,5 +37,5 @@ module = ["datasets"]
 ignore_missing_imports = true  # datasets ships no type stubs
 
 [[tool.mypy.overrides]]
-module = ["unsloth", "unsloth.*", "trl"]
+module = ["unsloth", "unsloth.*", "trl", "torch"]
 ignore_missing_imports = true  # GPU-only deps, not installed on dev machines

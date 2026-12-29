@@ -1,7 +1,7 @@
 # Override on Colab (no venv): make train PY=python
 PY ?= .venv/bin/python
 
-.PHONY: install test data data-dry train eval
+.PHONY: install test data data-dry train eval app
 
 install:
 	uv venv --python 3.13 .venv
@@ -24,3 +24,7 @@ train:
 
 eval:
 	$(PY) -m src.evaluate
+
+# Add ARGS="--share" for a public link, or ARGS="--adapter <dir>" for another adapter.
+app:
+	$(PY) -m src.app $(ARGS)

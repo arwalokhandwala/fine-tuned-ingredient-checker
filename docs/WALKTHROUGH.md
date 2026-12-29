@@ -1,6 +1,6 @@
 # Walkthrough: the concept chain
 
-This document has 5 links. Each link answers the question at the end of the link before it.
+This document has 6 links. Each link answers the question at the end of the link before it.
 Read them in order. Each link has the same parts:
 
 1. **Fact**: what is true before we decide anything.
@@ -10,7 +10,7 @@ Read them in order. Each link has the same parts:
 5. **Next question**: the question that the next link answers.
 
 ```
-Problem → Regex → Why not RAG or a reasoning model → QLoRA distillation → Production serving
+Problem → Regex → Why not RAG or a reasoning model → QLoRA distillation → The live app → Production serving
 ```
 
 ---
@@ -195,11 +195,49 @@ These settings give about 43.6 million trainable parameters. That is about 0.5% 
 "Q" stores the frozen base model in 4-bit, so it fits on a 16 GB GPU. "LoRA" trains small adapter matrices instead of the full model. 87.5% recall means the system found 87.5% of the violations that the teacher found. It does not measure false positives, and it compares with the teacher, not with human experts.
 </details>
 
+**Next question:** How does a person in a shop get a verdict from this model?
+
+---
+
+## Link 5: The live app, from photo to verdict
+
+**Fact.** People in a shop do not type an ingredient list. They take a photo. Qwen3-8B reads text only, so it cannot read the photo.
+
+**Idea.** Add one step before the two layers, and keep the tested text pipeline the same.
+
+1. **Photo reader:** a vision model (Gemini, free tier) copies the ingredient list from the photo.
+2. **Text box:** the app shows the text. The user compares it with the label and can fix a word.
+3. **Router** ([src/predict.py](../src/predict.py)): regex runs first. A regex hit returns "do not eat" at once, and the model is not called.
+4. **Layer 2:** only labels that look clean go to the model. This is fine-tuned Qwen3-8B on a GPU, or Gemini without a GPU.
+5. **Pydantic:** the answer must match the contract. If it does not, the app says "do not eat". This is **fail closed**.
+
+**Why the text box matters.** A misread can drop an ingredient. A dropped ingredient can give a wrong "safe" verdict. So the user sees the text before they trust the verdict. If the reader finds no text, the app gives no verdict.
+
+**Trade-off: who reads the photo.**
+
+| Option | Gain | Cost |
+|---|---|---|
+| Vision API (our choice) | Reads curved, glossy and small print well; returns only the ingredient list | The photo leaves the machine; a rate limit on the free tier |
+| Local OCR on the CPU | The photo stays on the machine; no limit | Weaker on hard photos; returns all text, so the app must find the ingredient list |
+| A vision-language model as Layer 2 | One model for photo and check | We must label photos and fine-tune again; the tested text pipeline changes |
+
+**Trade-off: when to stop early.**
+
+| Option | Gain | Cost |
+|---|---|---|
+| Stop at a regex hit (our choice) | 0.1 ms for obvious cases; no model cost | The list of violations can be incomplete |
+| Always run the model | A full list of violations | About 2 seconds and one model call for every label |
+
+<details><summary><b>Recall check:</b> Why can the app stop at a regex hit, but not at a regex "no hit"?</summary>
+
+A regex hit already gives the correct verdict: do not eat. A regex "no hit" can be wrong, because regex cannot read hidden names like "nam pla". So a clean label must go to the model.
+</details>
+
 **Next question:** How do we serve this model to many users quickly and safely?
 
 ---
 
-## Link 5: Production serving with vLLM and guided decoding
+## Link 6: Production serving with vLLM and guided decoding
 
 **Fact.** Our evaluation calls `model.generate()` for one request at a time. The GPU stays mostly idle between requests. This method does not scale.
 
@@ -256,4 +294,5 @@ It guarantees that the output matches the JSON schema. It does not guarantee tha
 2. **Regex:** free, fast and explainable, but it cannot read context. It finds 80%.
 3. **Not RAG, not reasoning:** the model already has the knowledge. We need consistent behavior at low, predictable latency.
 4. **QLoRA distillation:** a large teacher labels data once. A 4-bit base with a small adapter learns from it on one T4. Recall goes to 87.5% with 100% valid JSON.
-5. **Production:** vLLM gives throughput, guided decoding gives valid JSON, Pydantic is the final check, and every layer fails closed.
+5. **The live app:** a vision model reads the photo, the user checks the text, regex stops obvious cases, and the model checks the rest.
+6. **Production:** vLLM gives throughput, guided decoding gives valid JSON, Pydantic is the final check, and every layer fails closed.

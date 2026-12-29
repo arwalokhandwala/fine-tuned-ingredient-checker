@@ -4,6 +4,7 @@
 - This repo checks a food label against dietary restrictions. It reports each ingredient that breaks a restriction.
 - It uses two layers: a regex filter, then a small fine-tuned model (Qwen3-8B with a LoRA adapter).
 - The fine-tuned model finds 87.5% of violations with 100% valid JSON. Regex alone finds 80%.
+- A mobile web app lets you take a photo of a label and check it: `make app`.
 
 👉 For the full reasoning, one step at a time, read [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md).
 
@@ -45,12 +46,19 @@ So the main metric is **Safety Recall**: the percentage of true violations that 
 1. **Builds a dataset.** It streams 350 real products from Open Food Facts. A teacher model (`gemini-3.5-flash-lite`) labels each product through Structured Outputs. Pydantic checks each label before the pipeline saves it.
 2. **Fine-tunes a model.** It trains a LoRA adapter on Qwen3-8B in 4-bit (QLoRA) on one free Colab T4 GPU.
 3. **Benchmarks three systems.** It compares regex, base Qwen3-8B and fine-tuned Qwen3-8B on 50 held-out products.
+4. **Serves live checks.** A router sends each label through both layers ([src/predict.py](src/predict.py)). You can use it from the command line or from a Gradio web app ([src/app.py](src/app.py)). In the app, you can take a photo of the label. A vision model reads the ingredient list from the photo ([src/label_reader.py](src/label_reader.py)).
 
 Every input and every output goes through one strict Pydantic v2 contract ([src/schemas.py](src/schemas.py)). If an answer does not match the contract, the system treats the product as unsafe. This rule is **fail closed**.
 
 ---
 
 ## 4. Architecture
+
+**The app at a glance.** One photo goes in. One verdict comes out.
+
+<p align="center"><img src="docs/system-design.svg" alt="System design: phone photo, photo reader, text box, Layer 1 regex, Layer 2 model, Pydantic check, then a verdict or fail closed" width="560"></p>
+
+**The full system, with training.**
 
 ```mermaid
 flowchart TD
@@ -61,22 +69,28 @@ flowchart TD
         D --> Q["QLoRA with Unsloth<br/>Qwen3-8B, 4-bit, r=16"]
     end
 
-    subgraph Inference["Online: check one label"]
+    subgraph Inference["Online: src/predict.py"]
+        PH["Label photo"] --> OCR["Vision model reads the text<br/>src/label_reader.py"]
+        OCR -- "text shown to the user" --> A
+        OCR -- "no text found" --> X2["Ask for a new photo<br/>no verdict"]
         A["Ingredient list + restrictions"] --> V1{"Pydantic: request"}
         V1 -- invalid --> X["Reject"]
-        V1 -- valid --> L1["Layer 1: regex<br/>patterns + exclusions"]
-        V1 -- valid --> L2["Layer 2: fine-tuned Qwen3-8B<br/>enable_thinking=False"]
-        L1 -.-> C["Combine<br/>(next step: union)"]
-        L2 -.-> C
-        C -.-> V2{"Pydantic: response"}
-        V2 -- invalid --> F["Fail closed: unsafe"]
-        V2 -- valid --> R["Result: violations list"]
+        V1 -- valid --> L1["Layer 1: regex<br/>about 0.1 ms"]
+        L1 -- "violation found" --> R1["Result: DO NOT EAT<br/>source: layer_1_regex"]
+        L1 -- "no violation" --> L2["Layer 2: fine-tuned Qwen3-8B on GPU<br/>or teacher model on CPU"]
+        L2 --> V2{"Pydantic: response"}
+        V2 -- valid --> R2["Result<br/>source: layer_2_*"]
+        V2 -- "invalid or error" --> F["Fail closed: DO NOT EAT<br/>source: fail_closed"]
     end
 
     Q --> L2
 ```
 
-Solid lines exist in the code today. Dotted lines are the next step: today the benchmark runs each layer on its own.
+**Why Layer 1 stops at the first violation.** A regex hit is already a "do not eat" verdict, so the model call is not necessary. This saves about 2 seconds for each obvious case. Only labels that look clean go to the model, which can find hidden ingredients.
+
+**Why the photo text is shown.** The vision model can misread small print. If it drops an ingredient, the check can say "safe" by mistake. So the app puts the text in the text box, and you can compare it with the label. If the model finds no text, the app gives no verdict.
+
+**Layer 2 choice.** With a CUDA GPU and an adapter in `outputs/lora_adapter/`, Layer 2 is the fine-tuned model. Without a GPU, Layer 2 is the teacher model through `OPENAI_API_KEY`, so the app also works on a laptop.
 
 ---
 
@@ -108,6 +122,32 @@ python -m src.evaluate --systems regex --test-path data/dry_run/test.jsonl
 2. Set the runtime to **T4 GPU**.
 3. Run all cells. The notebook labels the data (about 25 minutes), trains, evaluates, and saves the data and the adapter to Google Drive.
 
+### Path C: check a real label
+
+The app and the command need Layer 2: a CUDA GPU with the adapter, or `OPENAI_API_KEY` for the teacher model.
+
+```bash
+python -m src.predict --ingredients "Rice noodles, nam pla, salt" --restrictions no_dairy no_fish_oil
+```
+
+```bash
+make app
+```
+
+The photo button shows only when `OPENAI_API_KEY` is set, because Qwen3-8B reads text only. On a phone, the photo button opens the camera.
+
+To open the app on your phone, add a public link. Anyone with the link can use your GPU or API key, and the link stops after 72 hours.
+
+```bash
+make app ARGS="--share"
+```
+
+In Colab, use the adapter that the notebook saved to Google Drive:
+
+```python
+!make app PY=python ARGS="--share --adapter /content/drive/MyDrive/ingredient-checker/lora_adapter"
+```
+
 ### Settings for labeling
 
 | Variable | Use |
@@ -116,6 +156,7 @@ python -m src.evaluate --systems regex --test-path data/dry_run/test.jsonl
 | `OPENAI_BASE_URL` | Endpoint for an OpenAI-compatible provider, for example Gemini |
 | `LABELER_MODEL` | Teacher model name |
 | `LABELER_RPM` | Maximum requests per minute, to stay under a free-tier rate limit |
+| `VISION_MODEL` | Model that reads label photos in the app. If not set, the app uses `LABELER_MODEL` |
 
 ---
 
@@ -147,6 +188,11 @@ Test set: 50 held-out products. Hardware: Colab T4. Teacher: `gemini-3.5-flash-l
 - **We do not measure precision yet.** So we do not know the false-positive rate.
 - **The test set is small.** With 50 products, one or two examples can move a result by a few points.
 - **Zero false negatives is not reached.** The best system still misses 12.5% of violations.
+- **The router is not benchmarked as one system yet.** The table above measures each layer on its own.
+- **A Layer 1 hit stops the check.** The verdict is correct, but the list shows only what regex found. A second, hidden violation is not listed.
+- **Photo reading is not measured.** We have no test set of real label photos. A misread can drop an ingredient and give a wrong "safe" verdict. Always compare the text box with the label.
+- **The photo goes to an outside API.** This is true also on the GPU path, because Qwen3-8B cannot read images.
+- **The teacher fallback sends the label text to an outside API.** Use the GPU path if the data must stay local.
 - **The regex reads English labels only.** It flags "may contain traces of milk" as dairy, and it does not treat shrimp paste as fish.
 
 ---
@@ -161,6 +207,9 @@ Test set: 50 held-out products. Hardware: Colab T4. Teacher: `gemini-3.5-flash-l
 | `r=16`, `alpha=16`, all 7 linear layers | About 43.6M trainable parameters (0.5%); learns the strict format | More memory than attention-only | The model must learn an exact JSON format, and the MLP layers help with that. |
 | 1 epoch on 300 rows | Low risk of overfitting | The model sees each example once | The model already knows the facts. It only needs to learn our format and rules. |
 | `enable_thinking=False` everywhere | Low, predictable latency | No step-by-step reasoning | The same setting in training, evaluation and serving prevents train/serve skew. |
+| Layer 1 stops at the first violation | Obvious cases return in about 0.1 ms, with no model cost | The violation list can be incomplete | The verdict is already "do not eat". Speed matters more than a full list. |
+| Teacher model as Layer 2 without a GPU | The app works on any laptop | Cost for each request; data leaves the machine | A demo must run without a GPU. The GPU path stays the default when it is available. |
+| A vision API reads the photo, then the text goes through both layers | The tested text pipeline stays the same; the regex still sees exact words | A second model call; the photo leaves the machine | People take photos in a shop; they do not type. A separate step can be tested on its own. |
 | Loss on the response only | The model learns the answer, not the prompt | None in practice | The long system prompt is input, not output. |
 | Strict Pydantic at every boundary | Invalid data cannot move to the next step | Strict models reject small format differences | A silent format error can hide a safety miss. |
 
@@ -168,25 +217,28 @@ Test set: 50 held-out products. Hardware: Colab T4. Teacher: `gemini-3.5-flash-l
 
 ## 9. Engineering practices
 
-- **Tests first.** Each core function had a test before it had code. 52 tests run with `pytest -W error`, so any warning fails the run.
+- **Tests first.** Each core function had a test before it had code. 71 tests run with `pytest -W error`, so any warning fails the run.
 - **Static types.** All code passes `mypy --strict`.
 - **No GPU in tests.** Tests never load the model. They use a fake tokenizer, so they run on a laptop in under 1 second.
 - **One shared prompt function.** Training and evaluation use the same `format_chat`, so the two cannot drift apart.
 - **Reproducible data.** Restriction assignment and the train/test split use fixed seeds.
 - **Safe dry run.** `--dry-run` writes 10 mock rows to a separate folder, so it never overwrites real labels.
 - **Rate limits.** Labeling spaces its calls to a set rate, and the client retries with exponential backoff.
+- **Fail closed in code.** Any Layer 2 error, such as an API error or invalid JSON, gives "do not eat". A test checks this.
 - **Notebook without logic.** The Colab notebook only calls `make` targets. All logic is in `src/`.
 
 ---
 
 ## 10. Next steps
 
-1. **Union of the two layers.** Flag a product if regex or the model flags it. This should raise recall, but it can add false positives.
-2. **Measure precision.** Report the false-positive rate next to recall.
-3. **A human-labeled test set.** This removes the dependence on the teacher for the final number.
-4. **Serve with vLLM.** Continuous batching and PagedAttention give higher throughput. One base model can serve many LoRA adapters.
-5. **Guided decoding.** Constrain generation to the JSON schema, so invalid output becomes impossible.
-6. **Report p50 and p95 latency.** An average can hide slow requests.
+1. **Benchmark the router.** Add it as a fourth system in `make eval`.
+2. **Union of the two layers.** Today the router stops at the first regex hit. A union runs both layers on every label and lists every violation. This costs a model call for each label.
+3. **Benchmark photo reading.** Build a set of real label photos and measure how many ingredients the reader drops.
+4. **Measure precision.** Report the false-positive rate next to recall.
+5. **A human-labeled test set.** This removes the dependence on the teacher for the final number.
+6. **Serve with vLLM.** Continuous batching and PagedAttention give higher throughput. One base model can serve many LoRA adapters.
+7. **Guided decoding.** Constrain generation to the JSON schema, so invalid output becomes impossible.
+8. **Report p50 and p95 latency.** An average can hide slow requests.
 
 ---
 
@@ -199,7 +251,10 @@ Test set: 50 held-out products. Hardware: Colab T4. Teacher: `gemini-3.5-flash-l
 | [src/data_pipeline.py](src/data_pipeline.py) | Data streaming, teacher labels, JSONL output |
 | [src/train.py](src/train.py) | QLoRA fine-tune with Unsloth |
 | [src/evaluate.py](src/evaluate.py) | Benchmark of the three systems |
-| [tests/](tests/) | 52 tests, no GPU needed |
+| [src/predict.py](src/predict.py) | Live 2-layer router and command-line tool |
+| [src/label_reader.py](src/label_reader.py) | Reads the ingredient list from a label photo |
+| [src/app.py](src/app.py) | Mobile-friendly Gradio web app with photo input |
+| [tests/](tests/) | 71 tests, no GPU or API key needed |
 | [notebooks/colab_runner.ipynb](notebooks/colab_runner.ipynb) | Colab runner: data, train, eval |
-| [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) | The full reasoning as a 5-link chain |
+| [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) | The full reasoning as a 6-link chain |
 | [CLAUDE.md](CLAUDE.md) | Engineering standards for this repo |

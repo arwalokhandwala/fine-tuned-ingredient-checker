@@ -6,3 +6,5 @@ __pycache__/
 data/
 outputs/
 .ipynb_checkpoints/
+learning_log.md
+.gradio/

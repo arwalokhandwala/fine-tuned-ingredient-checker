@@ -44,3 +44,9 @@ class LabeledExample(_Strict):
 
     request: IngredientCheckRequest
     label: IngredientCheckResponse
+
+
+class LabelText(_Strict):
+    """What the vision model reads from a label photo. Empty text means no ingredient list was readable."""
+
+    ingredients_text: str
