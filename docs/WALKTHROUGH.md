@@ -1,124 +1,259 @@
 # Walkthrough: the concept chain
 
-Read top to bottom. Each step answers the question the step before it raises.
-Every step has the same shape: **Idea → Why → In this repo → Interview line.**
+This document has 5 links. Each link answers the question at the end of the link before it.
+Read them in order. Each link has the same parts:
+
+1. **Fact**: what is true before we decide anything.
+2. **Idea**: what we do because of that fact.
+3. **Trade-off**: what we gain, what we pay, and what we chose.
+4. **Recall check**: a question with a hidden answer. Answer it before you open it.
+5. **Next question**: the question that the next link answers.
 
 ```
-1. Problem → 2. Regex limits → 3. Why not RAG / reasoning models → 4. QLoRA distillation → 5. Production: vLLM + guided decoding
+Problem → Regex → Why not RAG or a reasoning model → QLoRA distillation → Production serving
 ```
 
 ---
 
-## 1. The problem
+## Link 1: The problem
 
-**Idea.** Given a food label's ingredient list and a user's restrictions, say which restrictions are violated and by which ingredient.
+**Fact.** A food label lists its ingredients as free text.
 
-**Why it's hard.**
-- Labels are free text: nested brackets, percentages, typos, many languages.
-- Meaning depends on context. "Milk" is dairy, but "coconut milk" isn't.
-- A **false negative** means telling an allergic user that something is safe when it isn't. A false alarm only costs a little convenience. So the metric is **Safety Recall** (zero false negatives), not accuracy.
-- Downstream code needs **machine-readable output**, so every answer must be valid JSON in a fixed schema.
+**The task.** A user gives one or more restrictions, for example "no fish". The system reads the label. It reports each ingredient that breaks a restriction.
 
-**In this repo.** [src/schemas.py](../src/schemas.py) defines the contract: `IngredientCheckRequest` goes in and `IngredientCheckResponse` comes out. A model validator rejects responses where `is_compliant` disagrees with `violations`.
+**Example.** A laksa label says "laksa paste (lemongrass, chilli, fish sauce)". The word "fish oil" is not on the label. But fish sauce comes from fish. So the label breaks "no fish".
 
-**Interview line.** *"I defined the output contract before the model. The model's job is to fill a schema, and anything outside the schema is an error."*
+**Two errors, two costs.**
+- **False positive:** the system flags a safe product. The user loses one product choice.
+- **False negative:** the system passes an unsafe product. The user can get sick.
 
-➡️ **Next question:** what's the cheapest thing that could work?
+A false negative costs much more. So the main metric is **recall**: the percentage of true violations that the system finds. The target is 100%, which means zero false negatives.
 
----
+**Why the output has a fixed format.** Other software reads the result. That software needs the same fields every time. So the contract comes first: one Pydantic schema for the input and one for the output ([src/schemas.py](../src/schemas.py)). If an answer does not match the schema, the system rejects it.
 
-## 2. Regex: what it's good at, and where it breaks
+**Fail closed.** When the system cannot give a valid answer, it treats the product as unsafe. It never treats "no answer" as "safe".
 
-**Idea.** Layer 1 is one pattern per restriction, plus a short list of exclusions.
+**Trade-off: recall against precision.**
 
-**What it's good at.**
-- It's free, takes microseconds, and is deterministic.
-- It's easy to audit: every flag points at the exact text that matched.
-- It catches the big obvious majority: "sugar", "palm oil", "milk".
+| Option | Gain | Cost |
+|---|---|---|
+| Flag more often | Higher recall: fewer unsafe products pass | Lower precision: more safe products get flagged |
+| Flag less often | Higher precision | Lower recall: more unsafe products pass |
 
-**Where it breaks.**
-- **False positives from context.** "Coconut milk", "cocoa butter" and "peanut butter" all match `milk|butter`. Each needs a hand-written exclusion.
-- **False negatives from the long tail.** "Laksa paste" hides fish sauce, and "natural flavouring (contains anchovy)" hides fish. No pattern list ever finishes.
-- **Exclusions interact.** "Coconut milk, skimmed milk powder" must exclude the first "milk" but still flag the second.
-- Every new language or restriction means another round of patterns.
+**Our choice:** high recall first. A false alarm is an annoyance. A miss is a safety failure.
 
-**In this repo.** [src/regex_guard.py](../src/regex_guard.py). The test `test_coconut_milk_exclusion_does_not_hide_real_dairy` exists because a careless exclusion silently drops real violations.
+<details><summary><b>Recall check:</b> Which error is worse here, and what does "fail closed" mean?</summary>
 
-**Interview line.** *"Regex handles the easy majority for free. It does a poor job on context and the long tail, and that's the gap the model fills."*
+A false negative is worse, because it tells the user that an unsafe product is safe. "Fail closed" means that an invalid or missing answer counts as unsafe.
+</details>
 
-➡️ **Next question:** why not just call a big model for everything?
+**Next question:** What is the simplest tool that can find "fish sauce" in text?
 
 ---
 
-## 3. Why not RAG? Why not a reasoning model?
+## Link 2: Regex, the first layer
 
-**RAG (retrieval-augmented generation)**
-- RAG fixes **missing knowledge**. Here the model already knows fish sauce is made from fish.
-- The real problem is **consistent classification into a fixed schema**. Retrieval doesn't help with that.
-- RAG adds a vector store, an extra round trip, and a new failure mode: fetching the wrong document.
+**Fact.** Most violations use common words: "sugar", "palm oil", "milk".
 
-**Reasoning / "thinking" models**
-- They spend hundreds to thousands of hidden tokens per request, which means more latency and more cost per call.
-- The output length varies, so latency is unpredictable, which is bad for an API with a time budget.
-- This task is shallow pattern-plus-context work, so long chains of reasoning don't buy recall.
-- A frontier model is still useful **offline**, as a teacher that labels the training data.
+**Idea.** A regular expression (regex) is a text pattern. Write one pattern for each restriction. Run the patterns on the label. This is Layer 1 ([src/regex_guard.py](../src/regex_guard.py)).
 
-**In this repo.** Qwen3 is a hybrid model, and `enable_thinking=False` switches its reasoning off. That flag is applied the same way in training and inference; see `format_chat` in [src/train.py](../src/train.py).
+**What regex does well.**
+- It costs nothing and runs in about 0.1 ms.
+- It is **deterministic**: the same input always gives the same output.
+- It is **explainable**: each flag points to the exact text that matched.
 
-**Interview line.** *"Use the big model once, offline, to write labels. Serve a small model that has learned to copy it."*
+**Where regex fails.**
+- **Context.** "Coconut milk" matches the pattern `milk`, but it is not dairy. Each case like this needs a hand-written exclusion rule.
+- **Hidden ingredients.** "Natural flavouring (contains anchovy)" hides fish. The list of patterns never ends.
+- **Rules that interact.** In "coconut milk, skimmed milk powder", the system must skip the first "milk" and flag the second. A broad exclusion rule skips both and causes a false negative.
 
-➡️ **Next question:** how does the small model learn to copy it cheaply?
+**Result on our test set:** regex finds 80.0% of violations.
 
----
+**Trade-off: rules against a model.**
 
-## 4. QLoRA distillation
+| Option | Gain | Cost |
+|---|---|---|
+| Regex only | Free, fast, explainable, easy to test | Misses context and the long tail of rare ingredients |
+| Model only | Understands context | Slower, costs GPU time, can give invalid output |
+| Regex first, then model | Regex handles common cases for free; the model handles context | Two systems to build and maintain |
 
-**Distillation**
-- The teacher (a large model behind an OpenAI-compatible API) labels about 350 real Open Food Facts products.
-- Labels come back through **Structured Outputs**, so each one is schema-shaped before it's saved, and Pydantic checks it again on save.
-- The student (Qwen3-8B) learns the mapping from input to JSON.
+**Our choice:** both layers. Regex is the cheap first pass. The model handles the cases that need context.
 
-**QLoRA = quantized base + LoRA adapters**
-- **Q (4-bit):** the 8B base weights are frozen and loaded in 4-bit (NF4), about 5–6 GB, so they fit on a 16 GB T4.
-- **LoRA:** a small pair of low-rank matrices sits beside chosen linear layers, and only those are trained, typically well under 1% of the parameters.
-- **Knobs:**
-  - `r` (rank) is the adapter's capacity.
-  - `lora_alpha / r` scales how much the adapter changes the output.
-  - `target_modules` chooses which layers get adapters: attention only, or attention plus MLP.
-- **Train on responses only:** the loss covers just the assistant's JSON. The long system prompt is context, not something to learn.
+<details><summary><b>Recall check:</b> Name two reasons why regex alone cannot reach 100% recall.</summary>
 
-**Why it works with 300 rows.** The model already knows the domain. Fine-tuning teaches *format and policy*, such as "coconut milk isn't dairy" and "only output this JSON". It doesn't teach new facts.
+1. It cannot read context, so it needs a manual exclusion rule for each case like "coconut milk".
+2. It cannot know every hidden ingredient, such as fish inside "natural flavouring".
+</details>
 
-**In this repo.** [src/data_pipeline.py](../src/data_pipeline.py) builds the data. [src/train.py](../src/train.py) runs Unsloth for one epoch with fp16 on the T4. [src/evaluate.py](../src/evaluate.py) shows whether it worked: base vs fine-tuned on Valid JSON % and Safety Recall %.
-
-**Interview line.** *"Fine-tuning changed behaviour, not knowledge: the base model already knew the facts, and the adapter taught it our schema and our edge-case policy."*
-
-➡️ **Next question:** how does this hold up at real traffic?
+**Next question:** If we need a model, why not use the largest model available, or give it extra documents?
 
 ---
 
-## 5. Production scaling: vLLM + guided decoding
+## Link 3: Why not RAG or a reasoning model
 
-**vLLM serving**
-- **PagedAttention + continuous batching** give much higher throughput than calling `model.generate()` in a loop.
-- **LoRA serving:** vLLM can load adapters on top of one shared base model (`--enable-lora`). One GPU can serve several adapter versions, which makes A/B tests and rollbacks cheap.
-- It exposes an **OpenAI-compatible API**. The data pipeline's client code works against it unchanged.
+**Fact.** A large language model already knows that fish sauce comes from fish. The knowledge is not missing.
 
-**Guided (constrained) decoding**
-- Pass the `IngredientCheckResponse` JSON schema to vLLM's structured-output / guided-JSON option. At each step, the decoder may only pick tokens that keep the output valid against the schema.
-- Result: **Valid JSON % becomes ~100% by construction**, not by hoping the model behaves.
-- Pydantic still validates afterwards. Guided decoding guarantees the *shape*; the model validator checks the *logic* (`is_compliant` must agree with `violations`).
+**What is missing is consistent behavior.** The model must apply our rules the same way every time. It must also return JSON that matches our schema every time.
 
-**Full production path**
-1. Pydantic validates the request.
-2. Layer 1 regex runs. A confident verdict returns in microseconds.
-3. Ambiguous cases go to vLLM (Qwen3-8B + LoRA, thinking off, guided JSON).
-4. Pydantic validates the response. Anything invalid **fails closed** and is treated as unsafe.
+**RAG (retrieval-augmented generation).** RAG searches a document store and adds the results to the prompt.
+- RAG solves missing knowledge. Our problem is not missing knowledge.
+- RAG adds a vector database, an extra network call, and a new failure: it can retrieve the wrong document.
 
-**Interview line.** *"Regex absorbs the cheap traffic, vLLM batches the rest, guided decoding makes the format guaranteed, and Pydantic is the final gate. Every layer fails closed."*
+**Reasoning models.** A reasoning model writes hidden "thinking" tokens before it answers.
+- Each thinking token costs time and money.
+- The number of thinking tokens changes from request to request. So the latency is not predictable.
+- Our task is short classification. Long reasoning does not add much recall.
+
+**Qwen3 can do both.** Qwen3 is a hybrid model: it can think or not think. We set `enable_thinking=False` everywhere: in training, in evaluation and in serving. If the setting differs between training and serving, the model sees a format at serving time that it did not see in training. This problem is **train/serve skew**.
+
+**Prompting a large API model for every request.**
+- It works, but each request costs money and depends on an outside service.
+- The data leaves our system.
+
+**Trade-off: where the large model goes.**
+
+| Option | Gain | Cost |
+|---|---|---|
+| Large API model for every request | Best quality, no training | Cost for each request, network latency, outside dependency |
+| RAG | Adds facts | Our problem is behavior, not facts; extra parts to fail |
+| Reasoning model | Better on multi-step problems | High and variable latency |
+| Large model offline as a teacher, small model online | Low cost per request, we own the model | Needs a training pipeline |
+
+**Our choice:** use the large model once, offline, to label data. Serve a small model that learns from those labels.
+
+<details><summary><b>Recall check:</b> Why does RAG not help this task, and what is train/serve skew?</summary>
+
+RAG adds knowledge, but the model already has the knowledge. The task needs consistent behavior and format. Train/serve skew is a difference between the input format in training and the input format in serving. Here it happens if `enable_thinking` differs between the two.
+</details>
+
+**Next question:** How does a small model learn from a large model on one cheap GPU?
 
 ---
 
-## One-breath summary
+## Link 4: QLoRA distillation
 
-> Contract first. Regex for the cheap majority. A big teacher labels data offline. QLoRA distils it into an 8B student with thinking off. vLLM with guided decoding serves it fast and schema-safe. Recall is the metric, because a miss is a safety bug.
+**Fact.** Our GPU is a free Colab T4 with 16 GB of memory. Qwen3-8B in 16-bit needs about 16 GB for the weights alone, so it does not fit for training.
+
+### Step A: Distillation
+
+**Distillation** means a large **teacher** model labels data, and a small **student** model learns from the labels.
+- Teacher: `gemini-3.5-flash-lite`, through an OpenAI-compatible API.
+- Data: 350 real products from Open Food Facts. 300 are for training and 50 are for testing.
+- The teacher returns labels through **Structured Outputs**, so each label already matches the schema. Pydantic checks each label again before we save it ([src/data_pipeline.py](../src/data_pipeline.py)).
+
+**Important limit.** Our test labels also come from the teacher. So our recall number measures agreement with the teacher, not with a human expert. If the teacher is wrong, the student learns the same error. The teacher quality sets the upper limit for the student.
+
+### Step B: Quantization (the "Q")
+
+**Quantization** stores each weight in fewer bits. QLoRA stores the base weights in 4-bit NF4 format. The 8B model then needs about 5 to 6 GB, and it fits on the T4. The base weights are frozen: training does not change them.
+
+### Step C: LoRA
+
+**LoRA (low-rank adaptation)** adds two small matrices next to selected layers. Training changes only these small matrices. These matrices are the **adapter**.
+
+Our settings ([src/train.py](../src/train.py)):
+
+| Setting | Value | What it controls |
+|---|---|---|
+| `r` (rank) | 16 | The size of the adapter, so how much it can learn |
+| `lora_alpha` | 16 | How strongly the adapter changes the output. The scale is `alpha / r` = 1.0 |
+| `target_modules` | All 7 linear layers | Which layers get an adapter: attention (`q`, `k`, `v`, `o`) and MLP (`gate`, `up`, `down`) |
+| Epochs | 1 | How many times the model sees each example |
+
+These settings give about 43.6 million trainable parameters. That is about 0.5% of the 8 billion in the base model.
+
+**Train on responses only.** The loss uses only the JSON answer. The long system prompt is input, not something the model must learn to write.
+
+**Why 300 examples are enough.** The model already knows the facts about food. Fine-tuning teaches it two behaviors: our output format, and our rules for edge cases such as "coconut milk is not dairy".
+
+**Trade-off: adapter size.**
+
+| Option | Gain | Cost |
+|---|---|---|
+| Low rank, attention only | Less memory, less **overfitting** (learning the training rows instead of the rule) | Can fail to learn a strict output format |
+| Higher rank, all layers | Learns format and rules better | More memory, more overfitting risk on 300 rows |
+| Full fine-tune | Maximum capacity | Does not fit on a T4; can damage what the model already knows (**catastrophic forgetting**) |
+
+**Our choice:** rank 16 on all 7 layers, 1 epoch. All layers help the model learn the strict format. One epoch limits overfitting on a small dataset.
+
+### Step D: The result
+
+| System | Valid JSON % | Safety Recall % | Avg Latency (ms) |
+|---|---:|---:|---:|
+| Layer 1 Regex | 100.0 | 80.0 | 0.1 |
+| Base Qwen3-8B | 96.0 | 82.5 | 3041.2 |
+| Fine-tuned Qwen3-8B | 100.0 | 87.5 | 2101.8 |
+
+- Fine-tuning raised valid JSON from 96% to 100%.
+- Fine-tuning raised recall by 5.0 points over the base model and 7.5 points over regex.
+- Fine-tuning reduced latency by 31%. We have not measured the cause yet.
+- The test set has only 50 products. So a difference of a few points can come from one or two examples.
+- We do not measure precision yet. So we do not know the false-positive rate.
+
+<details><summary><b>Recall check:</b> What does each letter in QLoRA do, and why does 87.5% recall not mean "87.5% correct"?</summary>
+
+"Q" stores the frozen base model in 4-bit, so it fits on a 16 GB GPU. "LoRA" trains small adapter matrices instead of the full model. 87.5% recall means the system found 87.5% of the violations that the teacher found. It does not measure false positives, and it compares with the teacher, not with human experts.
+</details>
+
+**Next question:** How do we serve this model to many users quickly and safely?
+
+---
+
+## Link 5: Production serving with vLLM and guided decoding
+
+**Fact.** Our evaluation calls `model.generate()` for one request at a time. The GPU stays mostly idle between requests. This method does not scale.
+
+### vLLM
+
+vLLM is an inference server for language models.
+- **Continuous batching:** vLLM adds new requests to the running batch at each step. It does not wait for the current batch to finish. This keeps the GPU busy.
+- **PagedAttention:** vLLM stores the attention cache (the **KV cache**) in small blocks, like pages in memory. Less memory is wasted, so more requests fit at the same time.
+- **Multi-LoRA serving:** one base model can serve many adapters. A new adapter version does not need a new GPU. This makes A/B tests and rollbacks cheap.
+- **OpenAI-compatible API:** the client code in our data pipeline also works with vLLM.
+
+### Guided decoding
+
+**Guided decoding** (also called constrained decoding) limits which tokens the model can choose at each step. We give vLLM the JSON schema of `IngredientCheckResponse`. The model can then only produce JSON that matches the schema.
+
+- Result: valid JSON becomes close to 100% because invalid output is impossible, not because the model behaves well.
+- Pydantic still checks every answer. Guided decoding controls the **shape** of the JSON. Pydantic also checks the **logic**: `is_compliant` must agree with the list of violations.
+
+### The full request path
+
+1. Pydantic checks the request.
+2. Regex runs.
+3. The model runs on vLLM with the adapter, thinking off and guided JSON.
+4. Pydantic checks the response.
+5. If any step fails, the system treats the product as unsafe.
+
+Each layer catches a different type of error. This design is **defense in depth**.
+
+**Trade-off: how to combine the two layers.**
+
+| Option | Gain | Cost |
+|---|---|---|
+| Regex decides clear cases, model gets the rest | Lowest cost and latency | A regex miss on a "clear" case is never checked again |
+| Run both, flag if either flags (union) | Highest recall | Model runs on every request; more false positives |
+| Model only | One system | Loses regex speed and explainability |
+
+**Our choice for the next step:** test the union. Recall is the main metric, so the extra cost and false positives are acceptable if recall goes up.
+
+**What production also needs.**
+- **Latency percentiles:** report p50 and p95 latency, not only the average. A few slow requests can hide in an average.
+- **Monitoring and drift:** new products and new ingredient words appear over time. Track the flag rate and sample answers for human review.
+- **A human-labeled test set:** this removes the dependence on the teacher for the final recall number.
+
+<details><summary><b>Recall check:</b> What does guided decoding guarantee, and what does it not guarantee?</summary>
+
+It guarantees that the output matches the JSON schema. It does not guarantee that the answer is correct, or that `is_compliant` agrees with the violations. Pydantic checks that logic, and recall measures correctness.
+</details>
+
+---
+
+## The chain on one page
+
+1. **Problem:** a missed violation can make a user sick, so recall is the main metric and the system fails closed.
+2. **Regex:** free, fast and explainable, but it cannot read context. It finds 80%.
+3. **Not RAG, not reasoning:** the model already has the knowledge. We need consistent behavior at low, predictable latency.
+4. **QLoRA distillation:** a large teacher labels data once. A 4-bit base with a small adapter learns from it on one T4. Recall goes to 87.5% with 100% valid JSON.
+5. **Production:** vLLM gives throughput, guided decoding gives valid JSON, Pydantic is the final check, and every layer fails closed.

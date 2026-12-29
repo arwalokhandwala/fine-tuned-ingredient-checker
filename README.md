@@ -1,96 +1,205 @@
 # fine-tuned-ingredient-checker
 
-Checks a food label's ingredient list against dietary restrictions (`no_dairy`, `no_fish_oil`, `no_added_sugar`, `no_refined_oils`) and returns schema-valid JSON listing each violation.
+**TL;DR**
+- This repo checks a food label against dietary restrictions. It reports each ingredient that breaks a restriction.
+- It uses two layers: a regex filter, then a small fine-tuned model (Qwen3-8B with a LoRA adapter).
+- The fine-tuned model finds 87.5% of violations with 100% valid JSON. Regex alone finds 80%.
 
-## Executive summary
+👉 For the full reasoning, one step at a time, read [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md).
 
-- **Problem:** Ingredient lists are messy free text. "Coconut milk" isn't dairy, and "laksa paste (… fish sauce)" is fish. A missed violation (false negative) is a safety failure, so **Safety Recall** is the headline metric.
-- **Approach:** a 2-layer hybrid.
-  - **Layer 1** is a deterministic regex filter: free, instant and explainable. It handles the obvious cases.
-  - **Layer 2** is `Qwen/Qwen3-8B` fine-tuned with QLoRA, distilled from a large teacher model's labels. It handles context the regex can't. Thinking mode is off (`enable_thinking=False`) for low, predictable latency.
-- **Contract:** every output from either layer is validated by Pydantic v2 ([src/schemas.py](src/schemas.py)). Invalid output is an error and is never passed downstream.
-- **Cost:** training is one epoch over 300 examples on a single 16 GB T4.
+---
 
-## Architecture
+## 1. Why this project exists
+
+A food label lists its ingredients as free text. People with allergies or diets must read every label by hand.
+
+The text is hard to read correctly:
+- "Coconut milk" contains the word "milk", but it is not dairy.
+- "Laksa paste (lemongrass, chilli, fish sauce)" contains fish, but the word "fish oil" is not on the label.
+
+The two possible errors have very different costs:
+- **False positive:** the system flags a safe product. The user loses one product choice.
+- **False negative:** the system passes an unsafe product. The user can get sick.
+
+So the main metric is **Safety Recall**: the percentage of true violations that the system finds. The target is 100%.
+
+---
+
+## 2. What we tried, and the limits we found
+
+| Step | Approach | Result | Limit |
+|---|---|---|---|
+| 1 | **Regex only.** One text pattern for each restriction. | 80.0% recall, 0.1 ms, 100% valid JSON | Cannot read context. Each case like "coconut milk" needs a manual rule. Rare hidden ingredients are missed. |
+| 2 | **Base Qwen3-8B with a prompt.** No training. | 82.5% recall, 96% valid JSON, 3041 ms | 4% of answers are not valid JSON. Recall improves only a little over regex. |
+| 3 | **RAG** (add retrieved documents to the prompt). Considered, not built. | — | RAG adds knowledge. The model already knows that fish sauce comes from fish. The problem is consistent behavior, not missing knowledge. |
+| 4 | **Reasoning model** (the model "thinks" before it answers). Considered, not built. | — | Thinking tokens add cost and latency, and the latency changes per request. Our task is short classification. |
+| 5 | **Large API model for every request.** Considered, not built. | — | Cost for each request, network latency, an outside dependency, and the data leaves our system. |
+| 6 | **QLoRA distillation.** A large teacher labels data once. Qwen3-8B learns from the labels. | **87.5% recall, 100% valid JSON, 2102 ms** | See [Known limits](#7-known-limits). |
+
+**The decision:** use the large model once, offline, as a teacher. Serve a small model that we own. Keep regex as a free first layer.
+
+---
+
+## 3. What this repo does
+
+1. **Builds a dataset.** It streams 350 real products from Open Food Facts. A teacher model (`gemini-3.5-flash-lite`) labels each product through Structured Outputs. Pydantic checks each label before the pipeline saves it.
+2. **Fine-tunes a model.** It trains a LoRA adapter on Qwen3-8B in 4-bit (QLoRA) on one free Colab T4 GPU.
+3. **Benchmarks three systems.** It compares regex, base Qwen3-8B and fine-tuned Qwen3-8B on 50 held-out products.
+
+Every input and every output goes through one strict Pydantic v2 contract ([src/schemas.py](src/schemas.py)). If an answer does not match the contract, the system treats the product as unsafe. This rule is **fail closed**.
+
+---
+
+## 4. Architecture
 
 ```mermaid
 flowchart TD
-    A["Ingredient list + restrictions<br/>IngredientCheckRequest"] --> V1{"Pydantic v2<br/>request validation"}
-    V1 -- invalid --> E["Reject: 422 / ValidationError"]
-    V1 -- valid --> L1["Layer 1: regex_guard.py<br/>patterns + exclusions"]
-    L1 -- confident verdict --> V2{"Pydantic v2<br/>response validation"}
-    L1 -- ambiguous --> L2["Layer 2: fine-tuned Qwen3-8B<br/>LoRA adapter, enable_thinking=False"]
-    L2 --> V2
-    V2 -- invalid --> F["Fail closed: treat as unsafe"]
-    V2 -- valid --> R["IngredientCheckResponse"]
-
-    subgraph Offline training
-        OFF["Open Food Facts<br/>HF streaming"] --> T["Teacher LLM<br/>Structured Outputs"]
-        T --> D["data/train.jsonl 300<br/>data/test.jsonl 50"]
-        D --> Q["QLoRA via Unsloth<br/>train.py"]
-        Q --> L2
+    subgraph Training["Offline: build data and train"]
+        OFF["Open Food Facts<br/>streamed from Hugging Face"] --> T["Teacher LLM<br/>Structured Outputs"]
+        T --> P1{"Pydantic check"}
+        P1 --> D["train.jsonl: 300<br/>test.jsonl: 50"]
+        D --> Q["QLoRA with Unsloth<br/>Qwen3-8B, 4-bit, r=16"]
     end
+
+    subgraph Inference["Online: check one label"]
+        A["Ingredient list + restrictions"] --> V1{"Pydantic: request"}
+        V1 -- invalid --> X["Reject"]
+        V1 -- valid --> L1["Layer 1: regex<br/>patterns + exclusions"]
+        V1 -- valid --> L2["Layer 2: fine-tuned Qwen3-8B<br/>enable_thinking=False"]
+        L1 -.-> C["Combine<br/>(next step: union)"]
+        L2 -.-> C
+        C -.-> V2{"Pydantic: response"}
+        V2 -- invalid --> F["Fail closed: unsafe"]
+        V2 -- valid --> R["Result: violations list"]
+    end
+
+    Q --> L2
 ```
 
-## Quickstart
+Solid lines exist in the code today. Dotted lines are the next step: today the benchmark runs each layer on its own.
 
-No local GPU? [Open `notebooks/colab_runner.ipynb` in Colab](https://colab.research.google.com/github/arwalokhandwala/fine-tuned-ingredient-checker/blob/main/notebooks/colab_runner.ipynb) and run every cell on a free T4. It goes from data to train to eval.
+---
 
-```bash
-make install    # uv venv + editable install with dev deps
-```
+## 5. Setup
 
-```bash
-make test       # pytest -W error + mypy --strict
-```
+### Path A: your laptop (no GPU)
+
+This path runs the tests, the mock pipeline and the regex benchmark.
 
 ```bash
-make data-dry   # 10 mock rows -> data/dry_run/ (no network)
-```
-
-```bash
-make data       # real run: needs OPENAI_API_KEY (optional OPENAI_BASE_URL, LABELER_MODEL, LABELER_RPM)
-```
-
-On a CUDA GPU machine (a T4 is enough), install the training extras first:
-
-```bash
-uv pip install --python .venv/bin/python -e ".[train]"
-```
-
-```bash
-make train      # writes outputs/lora_adapter/
+make install
 ```
 
 ```bash
-make eval       # prints the benchmark table below
+make test
 ```
 
-`python -m src.evaluate --systems regex` runs the regex-only benchmark on a CPU.
+```bash
+make data-dry
+```
 
-## Benchmark results
+```bash
+python -m src.evaluate --systems regex --test-path data/dry_run/test.jsonl
+```
 
-Run on `data/test.jsonl` (50 held-out products). **Not run yet:** fill in from `make eval` output.
+### Path B: Google Colab (free T4 GPU)
+
+1. Open [`notebooks/colab_runner.ipynb` in Colab](https://colab.research.google.com/github/arwalokhandwala/fine-tuned-ingredient-checker/blob/main/notebooks/colab_runner.ipynb).
+2. Set the runtime to **T4 GPU**.
+3. Run all cells. The notebook labels the data (about 25 minutes), trains, evaluates, and saves the data and the adapter to Google Drive.
+
+### Settings for labeling
+
+| Variable | Use |
+|---|---|
+| `OPENAI_API_KEY` | API key for the teacher model (OpenAI or Gemini) |
+| `OPENAI_BASE_URL` | Endpoint for an OpenAI-compatible provider, for example Gemini |
+| `LABELER_MODEL` | Teacher model name |
+| `LABELER_RPM` | Maximum requests per minute, to stay under a free-tier rate limit |
+
+---
+
+## 6. Metrics
+
+Test set: 50 held-out products. Hardware: Colab T4. Teacher: `gemini-3.5-flash-lite`.
 
 | System | Valid JSON % | Safety Recall % | Avg Latency (ms) |
 |---|---:|---:|---:|
-| Layer 1 Regex | — | — | — |
-| Base Qwen/Qwen3-8B | — | — | — |
-| Fine-tuned Qwen/Qwen3-8B | — | — | — |
+| Layer 1 Regex | 100.0 | 80.0 | 0.1 |
+| Base Qwen3-8B | 96.0 | 82.5 | 3041.2 |
+| Fine-tuned Qwen3-8B | 100.0 | **87.5** | 2101.8 |
 
-How each column is measured:
+**What the numbers show**
+- Fine-tuning raised valid JSON from 96% to 100%.
+- Fine-tuning raised recall by 5.0 points over the base model and by 7.5 points over regex.
+- Fine-tuning reduced latency by 31%. We have not measured the cause yet.
 
-- **Valid JSON %:** the raw output parses and validates against `IngredientCheckResponse` with no fence stripping.
-- **Safety Recall %:** the share of true violations caught. Invalid output counts as a miss.
-- **Avg Latency (ms):** wall-clock time per item with greedy decoding, batch size 1.
+**How we measure**
+- **Valid JSON %:** the raw output must parse and match the schema. We do not clean the output first.
+- **Safety Recall %:** we count each (product, restriction) pair that the teacher flags. Invalid output counts as a miss.
+- **Avg Latency:** time for each product, one request at a time, with greedy decoding.
 
-## Layout
+---
 
-| Path | Responsibility |
+## 7. Known limits
+
+- **The labels come from a teacher model.** So recall measures agreement with the teacher, not with a human expert. Teacher errors become student errors.
+- **We do not measure precision yet.** So we do not know the false-positive rate.
+- **The test set is small.** With 50 products, one or two examples can move a result by a few points.
+- **Zero false negatives is not reached.** The best system still misses 12.5% of violations.
+- **The regex reads English labels only.** It flags "may contain traces of milk" as dairy, and it does not treat shrimp paste as fish.
+
+---
+
+## 8. Design decisions and trade-offs
+
+| Decision | Gain | Cost | Why we chose it |
+|---|---|---|---|
+| Regex as Layer 1 | Free, 0.1 ms, deterministic, explainable | Cannot read context | It handles common words at no cost. Each flag points to exact text. |
+| Distillation instead of an API call per request | Low cost per request; we own the model; data stays with us | Needs a training pipeline; the teacher sets the quality limit | The teacher runs once, offline. Serving cost stays flat. |
+| QLoRA instead of a full fine-tune | Fits on a 16 GB T4; base weights stay frozen | Slightly lower capacity | A full fine-tune does not fit on a T4. It can also damage what the model knows (catastrophic forgetting). |
+| `r=16`, `alpha=16`, all 7 linear layers | About 43.6M trainable parameters (0.5%); learns the strict format | More memory than attention-only | The model must learn an exact JSON format, and the MLP layers help with that. |
+| 1 epoch on 300 rows | Low risk of overfitting | The model sees each example once | The model already knows the facts. It only needs to learn our format and rules. |
+| `enable_thinking=False` everywhere | Low, predictable latency | No step-by-step reasoning | The same setting in training, evaluation and serving prevents train/serve skew. |
+| Loss on the response only | The model learns the answer, not the prompt | None in practice | The long system prompt is input, not output. |
+| Strict Pydantic at every boundary | Invalid data cannot move to the next step | Strict models reject small format differences | A silent format error can hide a safety miss. |
+
+---
+
+## 9. Engineering practices
+
+- **Tests first.** Each core function had a test before it had code. 52 tests run with `pytest -W error`, so any warning fails the run.
+- **Static types.** All code passes `mypy --strict`.
+- **No GPU in tests.** Tests never load the model. They use a fake tokenizer, so they run on a laptop in under 1 second.
+- **One shared prompt function.** Training and evaluation use the same `format_chat`, so the two cannot drift apart.
+- **Reproducible data.** Restriction assignment and the train/test split use fixed seeds.
+- **Safe dry run.** `--dry-run` writes 10 mock rows to a separate folder, so it never overwrites real labels.
+- **Rate limits.** Labeling spaces its calls to a set rate, and the client retries with exponential backoff.
+- **Notebook without logic.** The Colab notebook only calls `make` targets. All logic is in `src/`.
+
+---
+
+## 10. Next steps
+
+1. **Union of the two layers.** Flag a product if regex or the model flags it. This should raise recall, but it can add false positives.
+2. **Measure precision.** Report the false-positive rate next to recall.
+3. **A human-labeled test set.** This removes the dependence on the teacher for the final number.
+4. **Serve with vLLM.** Continuous batching and PagedAttention give higher throughput. One base model can serve many LoRA adapters.
+5. **Guided decoding.** Constrain generation to the JSON schema, so invalid output becomes impossible.
+6. **Report p50 and p95 latency.** An average can hide slow requests.
+
+---
+
+## Repository layout
+
+| Path | What it contains |
 |---|---|
-| [src/schemas.py](src/schemas.py) | Pydantic v2 contracts |
-| [src/regex_guard.py](src/regex_guard.py) | Layer 1 regex filter |
-| [src/data_pipeline.py](src/data_pipeline.py) | HF streaming → teacher labels → JSONL |
-| [src/train.py](src/train.py) | Unsloth QLoRA fine-tune |
-| [src/evaluate.py](src/evaluate.py) | 3-way benchmark |
-| [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) | Concept chain, read top to bottom |
+| [src/schemas.py](src/schemas.py) | Pydantic v2 contracts for input, output and data rows |
+| [src/regex_guard.py](src/regex_guard.py) | Layer 1: regex patterns and exclusions |
+| [src/data_pipeline.py](src/data_pipeline.py) | Data streaming, teacher labels, JSONL output |
+| [src/train.py](src/train.py) | QLoRA fine-tune with Unsloth |
+| [src/evaluate.py](src/evaluate.py) | Benchmark of the three systems |
+| [tests/](tests/) | 52 tests, no GPU needed |
+| [notebooks/colab_runner.ipynb](notebooks/colab_runner.ipynb) | Colab runner: data, train, eval |
+| [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) | The full reasoning as a 5-link chain |
+| [CLAUDE.md](CLAUDE.md) | Engineering standards for this repo |
