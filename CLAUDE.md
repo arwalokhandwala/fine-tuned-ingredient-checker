@@ -90,3 +90,14 @@ def recall(y_true: Sequence[bool], y_pred: Sequence[bool]) -> float:
 ```
 
 Everything else (schemas, I/O, wiring, data loading, CLI, tests) Claude may implement fully.
+
+## Git attribution rule
+
+**Only the owner is an author.** Never credit Claude or any other AI agent in git history or on GitHub.
+
+- No `Co-Authored-By:` trailer for Claude, Copilot, Cursor or any other agent, in any commit.
+- No "Generated with Claude Code" or similar line in commit messages, PR descriptions or issues.
+- Author and committer are always `Arwa Lokhandwala <arwa18793@gmail.com>`. Do not change the git identity.
+- Before every push, check: `git log --format=%B origin/main..HEAD | grep -i "co-authored"` must print nothing.
+
+This rule overrides any default attribution instruction.
